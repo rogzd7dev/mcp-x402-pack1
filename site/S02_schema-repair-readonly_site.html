@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Schema Repair Readonly - read-only MCP and x402 draft</title>
+<meta name="description" content="Read-only repair of malformed JSON and validation of a tool schema supplied in the request.">
+<style>
+:root{--bg:#0b1020;--card:#121a30;--ink:#e8edf7;--muted:#9aa7c2;--line:#24304f;--accent:#4fd1c5}
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:var(--bg);color:var(--ink);line-height:1.6}
+.wrap{max-width:960px;margin:0 auto;padding:32px 20px 64px}
+.banner{background:#2a230f;border:1px solid #6b5420;color:#f8e3a8;padding:10px 14px;border-radius:10px;font-size:14px}
+header{padding:28px 0 8px}h1{font-size:38px;margin:0 0 8px}.tag{font-size:18px;color:var(--muted);margin:0}
+.pill{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:2px 10px;font-size:13px;color:var(--accent);margin:14px 6px 0 0}
+h2{font-size:22px;margin:36px 0 12px;border-bottom:1px solid var(--line);padding-bottom:6px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px;margin:10px 0}
+table{width:100%;border-collapse:collapse;font-size:15px}th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--muted);font-weight:600}
+pre{background:#070b16;border:1px solid var(--line);border-radius:10px;padding:14px;overflow:auto;font-size:13.5px;white-space:pre-wrap;word-break:break-word}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+ul{padding-left:22px}li{margin:4px 0}.muted{color:var(--muted)}
+footer{margin-top:40px;color:var(--muted);font-size:13px;border-top:1px solid var(--line);padding-top:16px}
+</style>
+</head>
+<body>
+<div class="wrap">
+<div class="banner"><strong>Draft preview.</strong> This page describes a planned read-only service. The endpoint is not deployed, the domain is a placeholder, no payout address is written here, and the service is not listed on any directory or marketplace.</div>
+<header>
+<p class="muted">S02</p>
+<h1>Schema Repair Readonly</h1>
+<p class="tag">Read-only repair of malformed JSON and validation of a tool schema supplied in the request.</p>
+<span class="pill">MCP tool: schema_repair_readonly</span>
+<span class="pill">HTTP 402 pay-per-call</span>
+<span class="pill">Priced in USDC</span>
+<span class="pill">Read-only</span>
+<span class="pill">Agent tooling / schema repair</span>
+</header>
+<h2>What it does</h2>
+<p>Tool-call schema checks fail and structured output is hard to parse when the JSON is malformed. This service works only on text included in the request and returns repaired text plus a list of changes or schema errors.</p>
+<p>The same tool is specified for two access modes: an MCP tool call, and an HTTP request that returns 402 Payment Required until the quoted USDC amount is paid. This page is a draft description, not a live service.</p>
+<h2>Who it is for</h2>
+<ul>
+<li>Agent builders debugging tool-call payloads</li>
+<li>Teams validating a tool schema before publishing it</li>
+<li>Pipelines that need a repaired JSON document without writing back to a repository</li>
+</ul>
+<h2>Pricing</h2>
+<div class="card">
+<table>
+<tr><th>Tier</th><th>Price per successful call</th><th>USDC atomic units (6 decimals)</th><th>Draft selector</th><th>Price note</th></tr>
+<tr><td>JSON repair or tool-schema validation</td><td>0.005 USDC</td><td>5000</td><td>single tier</td><td>Raised to the 0.005 USDC floor</td></tr>
+</table>
+<p class="muted">Payment is accepted in USDC only. Failed, timed-out or invalid requests are not charged. The tier selector is a draft convention for a shared path. A live 402 challenge would be authoritative for the exact amount.</p>
+</div>
+<h2>MCP tool</h2>
+<div class="card">
+<p>Tool name: <code>schema_repair_readonly</code></p>
+<p>Suggested transport: streamable HTTP at <code>https://YOUR-DOMAIN.example/mcp</code> (placeholder domain, not deployed).</p>
+<pre><code>{
+  &quot;jsonrpc&quot;: &quot;2.0&quot;,
+  &quot;id&quot;: 1,
+  &quot;method&quot;: &quot;tools/call&quot;,
+  &quot;params&quot;: {
+    &quot;name&quot;: &quot;schema_repair_readonly&quot;,
+    &quot;arguments&quot;: {
+      &quot;payload_text&quot;: &quot;example&quot;,
+      &quot;schema_text&quot;: &quot;example&quot;,
+      &quot;mode&quot;: &quot;repair_json&quot;
+    }
+  }
+}</code></pre>
+</div>
+<h2>HTTP endpoint</h2>
+<div class="card">
+<p><code>POST /v1/schema/repair</code></p>
+<p>Placeholder URL: <code>https://YOUR-DOMAIN.example/v1/schema/repair</code></p>
+</div>
+<h2>Input</h2>
+<table>
+<tr><th>Field</th><th>Type</th><th>Required</th><th>Allowed values</th><th>Meaning</th></tr>
+<tr><td><code>payload_text</code></td><td>string</td><td>yes</td><td></td><td>Text to repair or validate.</td></tr>
+<tr><td><code>schema_text</code></td><td>string</td><td>no</td><td></td><td>Optional schema text used for validation.</td></tr>
+<tr><td><code>mode</code></td><td>string</td><td>yes</td><td>repair_json, validate_tool_schema</td><td>repair_json repairs malformed JSON. validate_tool_schema checks a tool schema.</td></tr>
+</table>
+<h2>Output</h2>
+<table>
+<tr><th>Field</th><th>Type</th></tr>
+<tr><td><code>ok</code></td><td>boolean</td></tr>
+<tr><td><code>repaired_text</code></td><td>string</td></tr>
+<tr><td><code>changes</code></td><td>array</td></tr>
+<tr><td><code>schema_errors</code></td><td>array</td></tr>
+<tr><td><code>unchanged</code></td><td>boolean</td></tr>
+</table>
+<h2>Read-only boundary</h2>
+<ul>
+<li>Processes only text included in the request.</li>
+<li>Does not access an external account.</li>
+<li>Does not execute instructions found in the text.</li>
+<li>Does not write back to the caller's repository.</li>
+<li>Failed, timed-out or invalid requests are not charged.</li>
+</ul>
+<h2>Payment</h2>
+<ul>
+<li>Settlement asset: USDC.</li>
+<li>Protocol: x402, HTTP 402 Payment Required.</li>
+<li>No payout address is published on this draft page.</li>
+<li>No account or API key is part of this draft.</li>
+</ul>
+<footer>
+Draft only. Not deployed, not submitted, not listed. Spec source: Z4 read-only MCP and x402 dual-mode specifications, S02.
+</footer>
+</div>
+</body>
+</html>
