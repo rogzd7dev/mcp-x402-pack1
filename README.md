@@ -1,0 +1,80 @@
+# mcp-x402-pack1
+
+Five read-only tools served in two modes at once — MCP JSON-RPC and
+x402 paid HTTP — sharing one business layer and one anti-replay
+payment pipeline. Pure Python standard library, loopback bind only,
+deterministic mock payment verification. No private keys, no signing
+code paths, no real payments.
+
+## Tools
+
+| Spec | MCP tool | x402 route | Price tiers (USDC) |
+|---|---|---|---|
+| S01 | `mcp_endpoint_inspect` | `POST /v1/mcp/inspect` | 0.002 connectivity check (below floor, refused) / 0.005 full schema audit |
+| S02 | `schema_repair_readonly` | `POST /v1/schema/repair` | 0.001 (below floor, route refused) |
+| S03 | `x402_requirement_inspect` | `POST /v1/x402/inspect` | 0.002 protocol check (below floor, refused) / 0.005 receipt verification |
+| S04 | `chain_gas_nonce_read` | `POST /v1/chain/gas-nonce` | 0.001 and 0.002 (both below floor, route refused) |
+| S05 | `token_contract_readonly_screen` | `POST /v1/token/screen` | 0.005 single contract / 0.01 with calldata decode |
+
+Tier selection: an explicit integer `tier` request field wins;
+otherwise the tier is derived from the request flags (S01
+`schema_audit`, S03 `receipt_text`, S05 `include_calldata_decode`
+select tier 2). Spec prices are kept verbatim and never silently
+raised.
+
+## Price floor (fail-closed)
+
+Every paid tier must be priced at or above 0.005 USDC. Tiers below the
+floor are refused at route registration (recorded in the registry's
+rejection list and in `GET /openapi.json` under
+`x-price-floor-rejections`); a request selecting one gets
+`400 tier_price_below_floor` and is never charged. Below-floor spec
+tiers: S01 tier 1 (0.002), S02 tier 1 (0.001), S03 tier 1 (0.002),
+S04 tiers 1-2 (0.001 / 0.002).
+
+## Dual-mode usage
+
+MCP mode — `POST /mcp` with JSON-RPC 2.0:
+
+- `initialize` and `tools/list` are free.
+- `tools/call` is paid: send the mock `X-Payment` header bound to the
+  exact request body. Payment-layer outcomes return x402-style HTTP
+  responses (402 / 409 replay / 429 / 400 below-floor); protocol
+  problems return JSON-RPC errors (-32700, -32600, -32601, -32602).
+  Business errors return a `tools/call` result with `isError: true`.
+
+x402 mode — `POST` the matching `/v1/...` route. Without a payment
+header you get a static `402 payment_required` payload and no upstream
+work happens at all; with a valid mock payment you get the result;
+replaying the same (payer, nonce) gets `409 replay_detected`.
+
+Anti-replay (Guardian rules): atomic (payer, nonce) claim in SQLite,
+settle recorded before delivery, four-element credential binding
+(payTo / amount / asset+network / resource hash), per-IP rate limiting
+first, zero-private-key architecture, and demand statistics at
+`GET /stats` with test payers filtered. Failed or invalid work is
+never billed.
+
+S05 uses only `eth_getCode`, `eth_getStorageAt` and `eth_call`
+(enforced by a whitelist wrapper). An address with no bytecode returns
+a `no_code` error and no risk conclusion.
+
+## Run
+
+```sh
+python3 -m mcpx402.cli serve --mock --port 8897   # offline fixtures
+bash demo_dual_mode.sh                            # scripted dual-mode demo
+```
+
+## Tests
+
+```sh
+env -i /usr/bin/python3 -m unittest discover -s tests   # 77 tests
+```
+
+All tests and the demo run fully offline against the deterministic
+fixtures in `mcpx402/samples.py`.
+
+## License
+
+MIT License
