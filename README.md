@@ -6,6 +6,7 @@ payment pipeline. Pure Python standard library, loopback bind only,
 deterministic mock payment verification. No private keys, no signing
 code paths, no real payments.
 
+Listed on Glama: https://glama.ai/mcp/servers/rogzd7dev/mcp-x402-pack1
 ## Tools
 
 | Spec | MCP tool | x402 route | Price tiers (USDC) |
