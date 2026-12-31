@@ -79,3 +79,9 @@ fixtures in `mcpx402/samples.py`.
 ## License
 
 MIT License
+
+## Links & Contact
+
+- **Hosted Cloud Actors (Apify Store)**: https://apify.com/bespoken
+- **Updates & Direct Contact (X)**: https://x.com/amberintel
+- **GitHub Profile**: https://github.com/rogzd7dev
