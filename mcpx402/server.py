@@ -9,10 +9,9 @@ Both modes share one paid-request pipeline and one Guardian rule set:
      code or any upstream call (rule 4 cost isolation);
   3. mock verification incl. four-element binding (rule 3);
   4. atomic claim on (payer, nonce) -- replay loses here (rule 1);
-  5. mock settle is recorded BEFORE the business result is delivered
-     (rule 2, settle-before-deliver);
-  6. delivery is marked with its billable flag; failed work is not
-     billed (Z4 unified boundary).
+  5. the work runs; if it succeeded, the mock settle is recorded BEFORE
+     the result is delivered (rule 2, settle-before-deliver);
+  6. failed work is neither settled nor billed, but its nonce stays used.
 
 Route registration enforces the pack's hard price floor: any spec tier
 priced below config.MIN_ROUTE_PRICE_USDC (0.005 USDC) is refused at
@@ -21,6 +20,7 @@ never silently raised. A request that selects a refused tier gets a
 deterministic 400 `tier_price_below_floor` before any payment work.
 """
 import json
+import socket
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -28,7 +28,7 @@ from . import config, mcp
 from .antireplay import ClaimStore, RateLimiter
 from .payment import PaymentError, RecordingMockVerifier, parse_payment_header
 from .services import SERVICES, PriceBelowFloor, ServiceError, price_for
-from .transport import UrllibTransport
+from .transport import UrllibTransport, strict_loads
 
 
 class PriceFloorError(ValueError):
@@ -173,7 +173,6 @@ class Pack:
             return 409, {"ok": False, "error": "replay_detected",
                          "detail": "(payer, nonce) already claimed",
                          "billable": False}
-        self.claims.mark_settled(payer, nonce)
         service = SERVICES[price_route]
         try:
             status, result = service(params, self.transport)
@@ -186,9 +185,11 @@ class Pack:
                                    "detail": str(e), "billable": False}
         billable = bool(result.get("billable")) and status == 200
         result["billable"] = billable
+        if billable:
+            self.claims.mark_settled(payer, nonce)
         result.setdefault("payment", {"payer": payer, "nonce": nonce,
                                       "amount": payload["amount"],
-                                      "settled": True})
+                                      "settled": billable})
         self.claims.mark_delivered(payer, nonce, billable)
         return status, result
 
@@ -196,6 +197,7 @@ class Pack:
 def make_handler(pack):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = config.MAX_TIMEOUT_SECONDS  # an idle client is dropped
 
         def log_message(self, *args):
             pass
@@ -210,20 +212,39 @@ def make_handler(pack):
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
+            if self.close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(raw)
 
         def _read_body(self):
-            length = int(self.headers.get("Content-Length") or 0)
+            """The request body, or None after an error reply was sent."""
+            raw_length = self.headers.get("Content-Length") or "0"
+            if (self.headers.get("Transfer-Encoding")
+                    or not (raw_length.isascii() and raw_length.isdigit())):
+                # Where the body ends is unknown, so nothing that follows on
+                # this connection may be read as a new request.
+                self.close_connection = True
+                self._send(400, {"ok": False, "error": "bad_content_length",
+                                 "billable": False})
+                return None
+            length = int(raw_length)
             if length > config.MAX_BODY_BYTES:
+                # Drain a moderate excess so the client can read the reply;
+                # drop the connection when far more was announced.
                 remaining = length
+                if length > 8 * config.MAX_BODY_BYTES:
+                    self.close_connection = True
+                    remaining = 0
                 while remaining > 0:
                     chunk = self.rfile.read(min(65536, remaining))
                     if not chunk:
                         break
                     remaining -= len(chunk)
+                self._send(413, {"ok": False, "error": "payload_too_large",
+                                 "billable": False})
                 return None
-            return self.rfile.read(length) if length else b""
+            return self.rfile.read(length)
 
         def do_GET(self):
             path = self.path.split("?", 1)[0]
@@ -237,14 +258,12 @@ def make_handler(pack):
                 self._send(404, {"ok": False, "error": "not_found"})
 
         def do_POST(self):
+            body_bytes = self._read_body()
+            if body_bytes is None:
+                return
             path = self.path.split("?", 1)[0]
             if path != "/mcp" and path not in SERVICES:
                 self._send(404, {"ok": False, "error": "not_found"})
-                return
-            body_bytes = self._read_body()
-            if body_bytes is None:
-                self._send(413, {"ok": False, "error": "payload_too_large",
-                                 "billable": False})
                 return
             headers = {k: v for k, v in self.headers.items()}
             if path == "/mcp":
@@ -253,9 +272,9 @@ def make_handler(pack):
                 self._send(status, obj)
                 return
             try:
-                params = json.loads(body_bytes.decode("utf-8")) \
+                params = strict_loads(body_bytes.decode("utf-8")) \
                     if body_bytes else {}
-            except (ValueError, UnicodeDecodeError):
+            except ValueError:
                 self._send(400, {"ok": False, "error": "invalid_json",
                                  "billable": False})
                 return
@@ -270,4 +289,8 @@ def create_server(host="127.0.0.1", port=8897, pack=None):
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise ValueError("prototype servers bind to loopback only")
     pack = pack if pack is not None else Pack()
-    return ThreadingHTTPServer((host, port), make_handler(pack))
+
+    class Server(ThreadingHTTPServer):
+        address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
+
+    return Server((host, port), make_handler(pack))

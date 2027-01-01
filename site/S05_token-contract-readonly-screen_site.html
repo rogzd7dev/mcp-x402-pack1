@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Token Contract Readonly Screen - read-only MCP and x402 draft</title>
-<meta name="description" content="Read-only screen of token contract permissions such as proxy upgrade, mint, pause and blacklist.">
+<meta name="description" content="Read-only screen of token contract permissions such as proxy upgrade, mint, pause and ownership transfer.">
 <style>
 :root{--bg:#0b1020;--card:#121a30;--ink:#e8edf7;--muted:#9aa7c2;--line:#24304f;--accent:#4fd1c5}
 *{box-sizing:border-box}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:var(--bg);color:var(--ink);line-height:1.6}
@@ -27,7 +27,7 @@ footer{margin-top:40px;color:var(--muted);font-size:13px;border-top:1px solid va
 <header>
 <p class="muted">S05</p>
 <h1>Token Contract Readonly Screen</h1>
-<p class="tag">Read-only screen of token contract permissions such as proxy upgrade, mint, pause and blacklist.</p>
+<p class="tag">Read-only screen of token contract permissions such as proxy upgrade, mint, pause and ownership transfer.</p>
 <span class="pill">MCP tool: token_contract_readonly_screen</span>
 <span class="pill">HTTP 402 pay-per-call</span>
 <span class="pill">Priced in USDC</span>
@@ -35,7 +35,7 @@ footer{margin-top:40px;color:var(--muted);font-size:13px;border-top:1px solid va
 <span class="pill">Onchain data / contract risk screen</span>
 </header>
 <h2>What it does</h2>
-<p>Proxy upgrades, mint rights, pause controls and blacklist permissions are hard to see quickly. This service reads public contract code and storage and returns findings with evidence.</p>
+<p>Proxy upgrades, mint rights, pause controls and ownership transfers are hard to see quickly. This service reads public contract code and storage and returns findings with evidence.</p>
 <p>The same tool is specified for two access modes: an MCP tool call, and an HTTP request that returns 402 Payment Required until the quoted USDC amount is paid. This page is a draft description, not a live service.</p>
 <h2>Who it is for</h2>
 <ul>

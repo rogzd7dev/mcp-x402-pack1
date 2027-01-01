@@ -677,6 +677,7 @@ class TestHttpIntegration(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.server.shutdown()
+        cls.server.server_close()
 
     def _req(self, method, path, body=None, headers=None):
         req = urllib.request.Request(

@@ -7,7 +7,6 @@ a `billable` flag: per the Z4 unified boundary, failed / timed-out /
 invalid work is not billed.
 """
 import hashlib
-import ipaddress
 import json
 import re
 import time
@@ -16,7 +15,8 @@ from decimal import Decimal
 from urllib.parse import urlparse
 
 from . import config
-from .transport import TransportError, TransportTimeout
+from .transport import (TransportError, TransportTimeout, is_public_host,
+                        strict_loads)
 
 
 class ServiceError(Exception):
@@ -79,25 +79,17 @@ def price_for(path, params):
 # ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------
-_BLOCKED_HOSTNAMES = {"localhost", "metadata.google.internal"}
-
-
 def assert_public_url(url):
     """Literal-IP / known-hostname SSRF guard (pack1 convention; DNS
     resolution games are out of scope offline)."""
-    parsed = urlparse(url or "")
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ServiceError(400, "bad_url", "url must be an absolute http(s) URL")
-    host = parsed.hostname.lower()
-    if host in _BLOCKED_HOSTNAMES or host.endswith(".local") \
-            or host.endswith(".internal"):
-        raise ServiceError(400, "ssrf_blocked",
-                           f"host {host} is not a public target")
     try:
-        ip = ipaddress.ip_address(host)
+        parsed = urlparse(url if isinstance(url, str) else "")
+        host = parsed.hostname
     except ValueError:
-        return parsed
-    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+        host = None
+    if not host or parsed.scheme not in ("http", "https"):
+        raise ServiceError(400, "bad_url", "url must be an absolute http(s) URL")
+    if not is_public_host(host):
         raise ServiceError(400, "ssrf_blocked",
                            f"host {host} is not a public target")
     return parsed
@@ -125,13 +117,25 @@ def _rpc(net, url, method, params, timeout=5):
         raise ServiceError(502, "upstream_error",
                            f"RPC endpoint returned HTTP {status}")
     try:
-        doc = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+        doc = strict_loads(raw.decode("utf-8"))
+    except ValueError:
         raise ServiceError(502, "upstream_error", "RPC response not JSON")
-    if "error" in doc:
-        raise ServiceError(502, "rpc_error",
-                           f"{method}: {doc['error'].get('message', doc['error'])}")
+    if not isinstance(doc, dict):
+        raise ServiceError(502, "upstream_error", "RPC response not an object")
+    error = doc.get("error")
+    if error is not None:
+        message = error.get("message", error) if isinstance(error, dict) else error
+        raise ServiceError(502, "rpc_error", f"{method}: {message}")
     return doc.get("result")
+
+
+def _rpc_hex(call, method, params):
+    """A 0x-prefixed hex result as (text, int); anything else is an
+    upstream error, never a value."""
+    value = call(method, params)
+    if not isinstance(value, str) or not re.fullmatch(r"0x[0-9a-fA-F]*", value):
+        raise ServiceError(502, "upstream_error", f"{method}: result is not hex")
+    return value, int(value[2:] or "0", 16)
 
 
 class ReadOnlyRpc:
@@ -188,9 +192,9 @@ def svc_mcp_inspect(params, net):
     if status != 200:
         return 200, result
     try:
-        doc = json.loads(raw.decode("utf-8"))
+        doc = strict_loads(raw.decode("utf-8"))
         protocol = doc.get("result", {}).get("protocolVersion")
-    except (ValueError, UnicodeDecodeError, AttributeError):
+    except (ValueError, AttributeError):
         return 200, result
     if not protocol:
         return 200, result
@@ -206,13 +210,12 @@ def svc_mcp_inspect(params, net):
                 origin + "/.well-known/oauth-authorization-server",
                 method="GET", timeout=5)
             if ostatus == 200:
-                meta = json.loads(oraw.decode("utf-8"))
-                result["oauth_metadata_valid"] = bool(
+                meta = strict_loads(oraw.decode("utf-8"))
+                result["oauth_metadata_valid"] = isinstance(meta, dict) and bool(
                     meta.get("issuer")
                     and (meta.get("token_endpoint")
                          or meta.get("authorization_endpoint")))
-        except (TransportError, TransportTimeout, ValueError,
-                UnicodeDecodeError):
+        except (TransportError, TransportTimeout, ValueError):
             result["oauth_metadata_valid"] = False
 
     if schema_audit:
@@ -222,14 +225,22 @@ def svc_mcp_inspect(params, net):
         try:
             lstatus, lraw = net.fetch(mcp_url, method="POST",
                                       data=list_body, timeout=10)
-            tools = json.loads(lraw.decode("utf-8")).get("result", {}) \
-                .get("tools", []) if lstatus == 200 else []
-        except (TransportError, TransportTimeout, ValueError,
-                UnicodeDecodeError):
-            tools = []
+            tools = strict_loads(lraw.decode("utf-8"))["result"]["tools"] \
+                if lstatus == 200 else None
+        except (TransportError, TransportTimeout, ValueError, KeyError,
+                TypeError):
+            tools = None
+        if not isinstance(tools, list):
+            # The paid part of this call failed, so it is not billed.
+            result["schema_warnings"] = ["tools/list gave no tool array"]
+            result["billable"] = False
+            return 200, result
         result["tools_count"] = len(tools)
         warnings = []
         for tool in tools:
+            if not isinstance(tool, dict):
+                warnings.append("tools/list entry is not an object")
+                continue
             name = tool.get("name", "<unnamed>")
             if not tool.get("description"):
                 warnings.append(f"tool '{name}' missing description")
@@ -242,28 +253,43 @@ def svc_mcp_inspect(params, net):
 # ---------------------------------------------------------------------------
 # S02 -- schema_repair_readonly  (POST /v1/schema/repair)
 # ---------------------------------------------------------------------------
+_JSON_STRING = r'"(?:[^"\\]|\\.)*(?:"|\\?\Z)'
+
+
+def _sub_outside_strings(pattern, repl, text):
+    """re.sub that leaves double-quoted strings, even a cut-off one, alone."""
+    return re.sub(f"{_JSON_STRING}|{pattern}",
+                  lambda m: m[0] if m[0][0] == '"' else repl(m),
+                  text, flags=re.DOTALL)
+
+
 def _repair_json_text(text):
     changes = []
+    try:
+        strict_loads(text)
+        return text, changes  # already valid: never altered
+    except ValueError:
+        pass
     out = text.strip()
     if out.startswith("```"):
         out = re.sub(r"^```[a-zA-Z]*\s*", "", out)
         out = re.sub(r"\s*```$", "", out)
         changes.append("stripped markdown code fence")
-    fixed = re.sub(r",\s*([}\]])", r"\1", out)
+    fixed = _sub_outside_strings(r",\s*([}\]])", lambda m: m[1], out)
     if fixed != out:
         changes.append("removed trailing commas")
         out = fixed
-    fixed = re.sub(r"'([^'\\]*)'\s*:", r'"\1":', out)
-    fixed = re.sub(r":\s*'([^'\\]*)'", r': "\1"', fixed)
+    fixed = _sub_outside_strings(r"'([^'\\]*)'", lambda m: json.dumps(m[1]), out)
     if fixed != out:
         changes.append("converted single-quoted strings to double quotes")
         out = fixed
-    fixed = re.sub(r"([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:", r'\1"\2":', out)
+    fixed = _sub_outside_strings(r"([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:",
+                                 lambda m: f'{m[1]}"{m[2]}":', out)
     if fixed != out:
         changes.append("quoted unquoted object keys")
         out = fixed
     stack = []
-    for ch in out:
+    for ch in re.sub(_JSON_STRING, "", out, flags=re.DOTALL):
         if ch in "{[":
             stack.append(ch)
         elif ch in "}]" and stack:
@@ -283,13 +309,13 @@ def svc_schema_repair(params, net):
     if mode not in ("repair_json", "validate_tool_schema"):
         raise ServiceError(400, "invalid_param",
                            "mode must be repair_json or validate_tool_schema")
-    if len(payload_text.encode()) > config.MAX_BODY_BYTES:
+    if len(payload_text.encode("utf-8", "surrogatepass")) > config.MAX_BODY_BYTES:
         raise ServiceError(413, "payload_too_large", "payload_text over 1 MiB")
 
     if mode == "validate_tool_schema":
         errors = []
         try:
-            doc = json.loads(payload_text)
+            doc = strict_loads(payload_text)
         except ValueError as e:
             return 200, {"ok": False, "repaired_text": payload_text,
                          "changes": [], "schema_errors": [f"invalid JSON: {e}"],
@@ -315,18 +341,22 @@ def svc_schema_repair(params, net):
     errors = []
     parsed = None
     try:
-        parsed = json.loads(repaired)
+        parsed = strict_loads(repaired)
     except ValueError as e:
         errors.append(f"still invalid after repair: {e}")
     schema_text = params.get("schema_text")
     if parsed is not None and isinstance(schema_text, str) and schema_text:
         try:
-            schema = json.loads(schema_text)
+            schema = strict_loads(schema_text)
         except ValueError:
             schema = None
             errors.append("schema_text is not valid JSON")
         if isinstance(schema, dict) and isinstance(parsed, dict):
-            for field in schema.get("required", []) or []:
+            required = schema.get("required") or []
+            if not isinstance(required, list):
+                errors.append("schema_text: required is not an array")
+                required = []
+            for field in required:
                 if field not in parsed:
                     errors.append(f"$.{field}: required field missing")
     ok = not errors
@@ -340,19 +370,22 @@ def svc_schema_repair(params, net):
 # S03 -- x402_requirement_inspect  (POST /v1/x402/inspect)
 # ---------------------------------------------------------------------------
 _RECEIPT_FIELDS = ["transaction", "from", "to", "asset", "amount", "network"]
-_PAYTO_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+_PAYTO_RE = re.compile(r"0x[0-9a-fA-F]{40}")
 
 
 def _parse_payment_required(status, body_text):
     doc = None
     if body_text:
         try:
-            doc = json.loads(body_text)
+            doc = strict_loads(body_text)
         except ValueError:
             doc = None
     accepts = []
     if isinstance(doc, dict):
-        accepts = doc.get("accepts") or []
+        accepts = doc.get("accepts")
+    if not isinstance(accepts, list) \
+            or not all(isinstance(a, dict) for a in accepts):
+        accepts = []
     first = accepts[0] if accepts else {}
     return {
         "http_status": status,
@@ -361,7 +394,7 @@ def _parse_payment_required(status, body_text):
         "asset": first.get("asset"),
         "network": first.get("network"),
         "amount": first.get("maxAmountRequired"),
-        "pay_to_format_ok": bool(_PAYTO_RE.match(str(first.get("payTo", "")))),
+        "pay_to_format_ok": bool(_PAYTO_RE.fullmatch(str(first.get("payTo", "")))),
     }
 
 
@@ -372,6 +405,10 @@ def svc_x402_inspect(params, net):
     if not endpoint_url and not headers_text:
         raise ServiceError(400, "missing_param",
                            "endpoint_url or payment_required_headers required")
+    for name, value in (("payment_required_headers", headers_text),
+                        ("receipt_text", receipt_text)):
+        if value is not None and not isinstance(value, str):
+            raise ServiceError(400, "invalid_param", f"{name} must be a string")
     warnings = []
     if endpoint_url:
         assert_public_url(endpoint_url)
@@ -384,7 +421,8 @@ def svc_x402_inspect(params, net):
             raise ServiceError(502, "upstream_error", f"endpoint fetch failed: {e}")
         parsed = _parse_payment_required(status, body_text)
     else:
-        lines = str(headers_text).splitlines()
+        headers_text = headers_text.replace("\r\n", "\n")
+        lines = headers_text.splitlines()
         status = None
         for line in lines:
             m = re.match(r"HTTP/\S+\s+(\d{3})", line.strip())
@@ -392,9 +430,9 @@ def svc_x402_inspect(params, net):
                 status = int(m.group(1))
                 break
         body_text = ""
-        if "\n\n" in str(headers_text):
-            body_text = str(headers_text).split("\n\n", 1)[1]
-        elif isinstance(headers_text, str) and headers_text.strip().startswith("{"):
+        if "\n\n" in headers_text:
+            body_text = headers_text.split("\n\n", 1)[1]
+        elif headers_text.strip().startswith("{"):
             body_text = headers_text
             status = 402 if '"accepts"' in headers_text else status
         parsed = _parse_payment_required(status, body_text)
@@ -406,13 +444,13 @@ def svc_x402_inspect(params, net):
     if receipt_text is not None:
         receipt_fields = {}
         try:
-            rdoc = json.loads(receipt_text)
+            rdoc = strict_loads(receipt_text)
             if isinstance(rdoc, dict):
                 receipt_fields = {f: f in rdoc for f in _RECEIPT_FIELDS}
             else:
                 receipt_fields = {f: False for f in _RECEIPT_FIELDS}
         except ValueError:
-            receipt_fields = {f: f in str(receipt_text)
+            receipt_fields = {f: f in receipt_text
                               for f in _RECEIPT_FIELDS}
     return 200, {"ok": True, **parsed, "receipt_fields_present": receipt_fields,
                  "warnings": warnings, "billable": True}
@@ -423,7 +461,7 @@ def svc_x402_inspect(params, net):
 # ---------------------------------------------------------------------------
 def svc_chain_gas_nonce(params, net):
     chain = params.get("chain")
-    if chain not in config.CHAIN_RPC_NODES:
+    if not isinstance(chain, str) or chain not in config.CHAIN_RPC_NODES:
         raise ServiceError(400, "invalid_param",
                            f"chain must be one of {sorted(config.CHAIN_RPC_NODES)}")
     include_nonce = bool(params.get("include_nonce"))
@@ -431,7 +469,7 @@ def svc_chain_gas_nonce(params, net):
     if include_nonce and not address:
         raise ServiceError(400, "missing_param",
                            "address is required when include_nonce is true")
-    if address and not _PAYTO_RE.match(str(address)):
+    if address and not _PAYTO_RE.fullmatch(str(address)):
         raise ServiceError(400, "invalid_param", "address is not a 0x address")
     cross_read = params.get("tier") == 2
     nodes = config.CHAIN_RPC_NODES[chain]
@@ -439,26 +477,30 @@ def svc_chain_gas_nonce(params, net):
     warnings = []
     gas_values, priority_values = [], []
     block_number, nonce = None, None
+
+    def read(url, method, args):
+        return _rpc_hex(lambda m, p: _rpc(net, url, m, p), method, args)[1]
+
     for url in use_nodes:
         try:
-            gas_values.append(int(_rpc(net, url, "eth_gasPrice", []), 16))
+            gas_values.append(read(url, "eth_gasPrice", []))
         except ServiceError:
             warnings.append(f"gas price unavailable from {url}")
             continue
         try:
             priority_values.append(
-                int(_rpc(net, url, "eth_maxPriorityFeePerGas", []), 16))
+                read(url, "eth_maxPriorityFeePerGas", []))
         except ServiceError:
             warnings.append(f"priority fee unavailable from {url}")
         if block_number is None:
             try:
-                block_number = int(_rpc(net, url, "eth_blockNumber", []), 16)
+                block_number = read(url, "eth_blockNumber", [])
             except ServiceError:
                 warnings.append(f"block number unavailable from {url}")
         if include_nonce and nonce is None:
             try:
-                nonce = int(_rpc(net, url, "eth_getTransactionCount",
-                                 [address, "latest"]), 16)
+                nonce = read(url, "eth_getTransactionCount",
+                             [address, "latest"])
             except ServiceError:
                 warnings.append(f"nonce unavailable from {url}")
     if not gas_values:
@@ -499,34 +541,36 @@ _CALLDATA_FUNCS = {
     "3659cfe6": "upgradeTo(address)",
 }
 _SEVERITY_ORDER = ["NONE", "LOW", "MEDIUM", "HIGH", "CRITICAL"]
-_ZERO_WORD = "0x" + "00" * 32
 
 
 def svc_token_screen(params, net):
     chain = params.get("chain", "base")
-    if chain not in config.CHAIN_RPC_NODES:
+    if not isinstance(chain, str) or chain not in config.CHAIN_RPC_NODES:
         raise ServiceError(400, "invalid_param",
                            f"chain must be one of {sorted(config.CHAIN_RPC_NODES)}")
     address = params.get("contract_address")
-    if not address or not _PAYTO_RE.match(str(address)):
+    if not address or not _PAYTO_RE.fullmatch(str(address)):
         raise ServiceError(400, "invalid_param",
                            "contract_address must be a 0x address")
     rpc = ReadOnlyRpc(net, config.CHAIN_RPC_NODES[chain][0])
-    code = rpc.call("eth_getCode", [address, "latest"])
-    if not code or code == "0x":
+    code = _rpc_hex(rpc.call, "eth_getCode", [address, "latest"])[0]
+    if code == "0x":
         # Z4 S05: an address with no bytecode gets an error explanation,
         # never a risk conclusion -- and it is not billed.
         raise ServiceError(400, "no_code",
                            "address has no contract bytecode (EOA or empty); "
                            "no risk conclusion is produced")
     findings = []
+    if len(code) % 2:
+        raise ServiceError(502, "upstream_error", "eth_getCode: odd-length hex")
     code_bytes = bytes.fromhex(code[2:])
     for slot, label, severity in (
             (_IMPL_SLOT, "EIP-1967 implementation slot", "HIGH"),
             (_ADMIN_SLOT, "EIP-1967 admin slot", "MEDIUM"),
             (_BEACON_SLOT, "EIP-1967 beacon slot", "MEDIUM")):
-        value = rpc.call("eth_getStorageAt", [address, slot, "latest"])
-        if value and value.lower() != _ZERO_WORD:
+        value, number = _rpc_hex(rpc.call, "eth_getStorageAt",
+                                 [address, slot, "latest"])
+        if number:
             findings.append({
                 "severity": severity,
                 "evidence": f"{label} is set to {value}",
@@ -540,16 +584,16 @@ def svc_token_screen(params, net):
                             f"at byte offset {idx}",
                 "selector": "0x" + selector})
     # Verified-source fixture check (offline stand-in for an explorer).
-    unverified = True
+    unverified = None  # not checked
     try:
         vstatus, vraw = net.fetch(
             config.EXPLORER_VERIFY_URL.format(address=address),
             method="GET", timeout=5)
         if vstatus == 200:
-            vdoc = json.loads(vraw.decode("utf-8"))
+            vdoc = strict_loads(vraw.decode("utf-8"))
             unverified = not (vdoc.get("status") == "1" and vdoc.get("result"))
-    except (TransportError, TransportTimeout, ValueError, UnicodeDecodeError):
-        unverified = True
+    except (TransportError, TransportTimeout, ValueError, AttributeError):
+        pass
     if unverified:
         findings.append({
             "severity": "LOW",
@@ -565,10 +609,13 @@ def svc_token_screen(params, net):
                   "bytecode and storage-slot screen only; no source audit",
                   "only eth_getCode, eth_getStorageAt and eth_call are used"],
               "billable": True}
+    if unverified is None:
+        result["limitations"].append(
+            "source verification could not be checked")
     if params.get("include_calldata_decode"):
         calldata = params.get("calldata")
-        if calldata and isinstance(calldata, str) \
-                and calldata.startswith("0x") and len(calldata) >= 10:
+        if isinstance(calldata, str) \
+                and re.fullmatch(r"0x[0-9a-fA-F]{8,}", calldata):
             selector = calldata[2:10].lower()
             func = _CALLDATA_FUNCS.get(selector, "unknown")
             decode = {"selector": "0x" + selector, "function": func}

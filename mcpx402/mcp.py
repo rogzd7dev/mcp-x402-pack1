@@ -16,6 +16,7 @@ import json
 
 from . import config
 from .services import SERVICES
+from .transport import strict_loads
 
 PROTOCOL_VERSION = "2025-03-26"
 
@@ -118,8 +119,8 @@ def handle_jsonrpc(pack, body_bytes, headers, client_ip):
     """Returns (http_status, response_dict_or_None). A None response
     means 'no body' (notifications)."""
     try:
-        doc = json.loads(body_bytes.decode("utf-8")) if body_bytes else None
-    except (ValueError, UnicodeDecodeError):
+        doc = strict_loads(body_bytes.decode("utf-8")) if body_bytes else None
+    except ValueError:
         return 400, _error(None, -32700, "parse error")
     if not isinstance(doc, dict) or doc.get("jsonrpc") != "2.0" \
             or not isinstance(doc.get("method"), str):

@@ -4,9 +4,11 @@ Five read-only tools served in two modes at once — MCP JSON-RPC and
 x402 paid HTTP — sharing one business layer and one anti-replay
 payment pipeline. Pure Python standard library, loopback bind only,
 deterministic mock payment verification. No private keys, no signing
-code paths, no real payments.
+code paths, no real payments. With `--mock` the server is fully offline;
+without it, the tools read the public URLs and RPC nodes a request names.
 
 Listed on Glama: https://glama.ai/mcp/servers/rogzd7dev/mcp-x402-pack1
+
 ## Tools
 
 | Spec | MCP tool | x402 route | Price tiers (USDC) |
@@ -31,7 +33,10 @@ rejection list and in `GET /openapi.json` under
 `x-price-floor-rejections`); a request selecting one gets
 `400 tier_price_below_floor` and is never charged. Below-floor spec
 tiers: S01 tier 1 (0.002), S02 tier 1 (0.001), S03 tier 1 (0.002),
-S04 tiers 1-2 (0.001 / 0.002).
+S04 tiers 1-2 (0.001 / 0.002). S02 and S04 have no tier at or above the
+floor, so `tools/list` shows them but every call to them is refused. The
+pages in `site/` are drafts of a planned hosted version and quote 0.005 USDC
+for these tiers; this package does not charge that.
 
 ## Dual-mode usage
 
@@ -50,15 +55,26 @@ work happens at all; with a valid mock payment you get the result;
 replaying the same (payer, nonce) gets `409 replay_detected`.
 
 Anti-replay (Guardian rules): atomic (payer, nonce) claim in SQLite,
-settle recorded before delivery, four-element credential binding
+settle recorded after the work succeeds and before delivery, four-element credential binding
 (payTo / amount / asset+network / resource hash), per-IP rate limiting
 first, zero-private-key architecture, and demand statistics at
 `GET /stats` with test payers filtered. Failed or invalid work is
-never billed.
+never billed or settled, but it uses up its nonce, so a retry needs a new
+one. The ledger lives in memory: a restart forgets used nonces.
+
+Targets named in a request must be public: internal hostnames and every
+spelling of a non-public IP address are refused, and the live transport
+also checks what the host resolves to and where it redirects. It connects
+with a second lookup, so a DNS server that changes its answer in between is
+not covered. S01 reads plain JSON answers only; a live MCP server that
+answers with an event stream or needs a session id is not reported as
+reachable or fully audited.
 
 S05 uses only `eth_getCode`, `eth_getStorageAt` and `eth_call`
 (enforced by a whitelist wrapper). An address with no bytecode returns
-a `no_code` error and no risk conclusion.
+a `no_code` error and no risk conclusion. Source verification is answered
+by an offline fixture; a live run reports it as not checked
+(`unverified: null`).
 
 ## Run
 
@@ -70,7 +86,7 @@ bash demo_dual_mode.sh                            # scripted dual-mode demo
 ## Tests
 
 ```sh
-env -i /usr/bin/python3 -m unittest discover -s tests   # 77 tests
+env -i /usr/bin/python3 -m unittest discover -s tests   # 102 tests
 ```
 
 All tests and the demo run fully offline against the deterministic

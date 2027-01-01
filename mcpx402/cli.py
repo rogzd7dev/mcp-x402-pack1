@@ -23,13 +23,18 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command == "serve":
         pack = Pack(transport=build_mock_transport()) if args.mock else Pack()
-        server = create_server(port=args.port, pack=pack)
+        try:
+            server = create_server(port=args.port, pack=pack)
+        except (OSError, OverflowError) as e:
+            parser.exit(1, f"error: cannot listen on port {args.port}: {e}\n")
         print(f"mcp-x402-pack1 listening on 127.0.0.1:{args.port} "
               f"({'mock' if args.mock else 'live'} transport)")
         try:
             server.serve_forever()
         except KeyboardInterrupt:
-            server.shutdown()
+            pass
+        finally:
+            server.server_close()
     return 0
 
 
